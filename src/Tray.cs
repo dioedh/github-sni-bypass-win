@@ -10,9 +10,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("GitHub SNI Bypass 托盘")]
 [assembly: System.Reflection.AssemblyProduct("GitHub SNI Bypass")]
 [assembly: System.Reflection.AssemblyCompany("Delete&")]
-[assembly: System.Reflection.AssemblyVersion("1.1.22.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.22.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.1.22")]
+[assembly: System.Reflection.AssemblyVersion("1.3.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.2")]
 
 namespace GsnibTray
 {
