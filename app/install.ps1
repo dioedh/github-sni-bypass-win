@@ -29,7 +29,11 @@ Write-Host '[2/6] 写入 hosts（GitHub 域名固定到直连 IP，绕开 DNS �
 $HostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $Begin = '# >>> GitHubSNI-Bypass begin >>>'
 $End   = '# <<< GitHubSNI-Bypass end <<<'
-$old   = (Get-Content -LiteralPath $HostsFile -Encoding UTF8) -join "`n"
+try { $old = (Get-Content -LiteralPath $HostsFile -Encoding UTF8) -join "`n" }
+catch {
+    Write-Host '      hosts 正被其它程序占用，本轮不改写（原文件完好，稍后会自动重试）' -ForegroundColor Red
+    exit 1
+}
 # 先记下上一轮钉过的地址，本轮取数失败时可复用，避免因一次超时丢掉有效解析
 $prev  = @{}
 foreach ($ln in ($old -split "`n")) {
@@ -127,19 +131,55 @@ foreach ($d in (Get-Content -LiteralPath (Join-Path $Target 'github-hosts.txt'))
     if ($seedFor -contains $d) { $cand = @($cand + $seed) }
     # codeload 走独立 CDN，吞吐差异比延迟大，单独给已知快节点并放宽候选上限
     if ($d -eq 'codeload.github.com') { $cand = @($cand + @('57.155.223.241', '20.6.7.16', '20.247.166.65')) }
-    $cap = if ($d -eq 'codeload.github.com') { 5 } else { 3 }
+    # raw 的 4 个边缘质量差异大（实测 .109 有 1/8 卡死），全部纳入比较
+    if ($d -eq 'raw.githubusercontent.com') { $cand = @($cand + @('185.199.108.133', '185.199.110.133', '185.199.111.133')) }
+    $cap = if ($d -eq 'codeload.github.com' -or $d -eq 'raw.githubusercontent.com') { 6 } else { 3 }
     $map[$d] = @($cand | Select-Object -Unique | Select-Object -First $cap)
 }
 function Write-HostsBlock($m) {
+    # 解析结果为空说明这轮取数整体失败，宁可不改也不能把 hosts 写坏
+    if ($m.Count -eq 0) { throw '解析结果为空，拒绝改写 hosts' }
+
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add($Begin)
     $lines.Add('# 由 GitHubSNI-Bypass 维护，卸载时整段删除，请勿手工编辑')
     foreach ($d in $m.Keys) { foreach ($ip in $m[$d]) { $lines.Add("$ip`t$d") } }
     $lines.Add($End)
-    Set-Content -LiteralPath $HostsFile -Value ($old.TrimEnd() + "`n" + ($lines -join "`n") + "`n") -Encoding UTF8
+
+    $base = ''
+    try { $base = [IO.File]::ReadAllText($HostsFile) } catch { throw "读取 hosts 失败：$($_.Exception.Message)" }
+    # 清掉可能残留的旧段：有结束标记就删到标记为止，没有就删到文件末尾（用索引，避免正则边界漏删导致越钉越多）
+    $bi = $base.IndexOf($Begin)
+    if ($bi -ge 0) {
+        $ei = $base.IndexOf($End, $bi)
+        if ($ei -ge 0) { $base = $base.Substring(0, $bi) + $base.Substring($ei + $End.Length) }
+        else { $base = $base.Substring(0, $bi) }
+        # 顺带清掉紧邻的空行与残留的 IP 行
+        $base = [regex]::Replace($base, '(?s)\s*$', '')
+    }
+    $text = $base.TrimEnd() + "`r`n" + ($lines -join "`r`n") + "`r`n"
+    if (-not $text.Contains($End) -or $text.Length -lt 100) { throw '生成内容异常，拒绝写入 hosts' }
+
+    # 先写临时文件再原子替换：中途被拦也只会失败，原 hosts 完好，且有 .gsnib-bak 可回滚
+    $tmp = "$HostsFile.gsnib-new"
+    $bak = "$HostsFile.gsnib-bak"
+    [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
+    try {
+        if (Test-Path -LiteralPath $HostsFile) { [IO.File]::Replace($tmp, $HostsFile, $bak) }
+        else { [IO.File]::Move($tmp, $HostsFile) }
+    } catch {
+        # 被安全软件占用时退化为覆盖，但绝不先截断原文件
+        [IO.File]::Copy($tmp, $HostsFile, $true)
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
     try { ipconfig /flushdns | Out-Null } catch { }
 }
-Write-HostsBlock $map
+try { Write-HostsBlock $map }
+catch {
+    Write-Host ("      hosts 未做任何修改：{0}" -f $_.Exception.Message) -ForegroundColor Red
+    Write-Host '      多半是 hosts 正被安全软件占用，稍后重试即可（原文件完好）' -ForegroundColor DarkGray
+    exit 1
+}
 Write-Host ("      hosts 已固定 {0} 个域名（共 {1} 条候选地址）" -f $map.Count, (@($map.Values | ForEach-Object { $_.Count }) | Measure-Object -Sum).Sum)
 if ($skipped.Count -gt 0) { Write-Host ("      未取到可信 IP，已跳过：{0}" -f ($skipped -join ', ')) -ForegroundColor Yellow }
 
@@ -147,6 +187,7 @@ if (-not $OnlyHosts) {
 Write-Host '[3/6] 建立开机自启计划任务'
 $action    = New-ScheduledTaskAction -Execute (Join-Path $Target 'GitHubSNI-Tray.exe')
 $trigger   = New-ScheduledTaskTrigger -AtLogOn
+# 主任务不做重复拉起：崩溃恢复由独立看门狗负责，这样用户主动退出后不会被重新拉起
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -RunLevel Highest -LogonType Interactive
 $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1))
@@ -154,6 +195,22 @@ Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Silent
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings `
     -Description 'GitHub SNI 分片：只作用于 GitHub 域名 443，随登录常驻' | Out-Null
+if (-not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+    Write-Host '      计划任务注册失败，自启与崩溃兜底不可用' -ForegroundColor Red
+    exit 1
+}
+$rep = (Get-ScheduledTask -TaskName $TaskName).Triggers | ForEach-Object { $_.Repetition.Interval }
+Write-Host ("      计划任务已注册，兜底拉起间隔 {0}" -f ($rep -join ','))
+
+# 独立看门狗：主任务因分片存活而卡在 Running 时，单靠重复触发器拉不起来，需要外部清场再拉起
+$wdName = 'GitHubSNI-Bypass-Watchdog'
+$wdAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + (Join-Path $Target 'watchdog.ps1') + '"')
+$wdTrigger = New-ScheduledTaskTrigger -Once -At ([DateTime]::Now)
+$wdTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At ([DateTime]::Now) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration ([TimeSpan]::FromDays(3650))).Repetition
+Unregister-ScheduledTask -TaskName $wdName -Confirm:$false -ErrorAction SilentlyContinue
+Register-ScheduledTask -TaskName $wdName -Action $wdAction -Trigger $wdTrigger -Principal $principal -Settings $settings -Description 'GitHubSNI-Bypass 看门狗：每分钟确认托盘存活' | Out-Null
+if (-not (Get-ScheduledTask -TaskName $wdName -ErrorAction SilentlyContinue)) { Write-Host '      看门狗任务注册失败' -ForegroundColor Red; exit 1 }
+Write-Host '      看门狗任务已注册（每分钟检查一次）'
 
 Write-Host '[4/6] 立即启动'
 Start-ScheduledTask -TaskName $TaskName
@@ -187,6 +244,7 @@ foreach ($d in @($map.Keys)) {
         $p = Get-ProbePath $d
         $cargs = @('-s', '-o', 'NUL')
         if ($d -eq 'codeload.github.com') { $cargs += @('-r', '0-1048575') }   # 下 1MB 才算得出吞吐
+        elseif ($d -eq 'raw.githubusercontent.com') { $cargs += @('-r', '0-65535') }   # raw 要下 64KB 才暴露中途卡死
         elseif ($d -ne 'github.com') { $cargs += @('-r', '0-1') }   # 主站要整页才看得出限速
         $cargs += @('--max-time', '6', '--resolve', ("{0}:443:{1}" -f $d, $ip),
                     '-w', '%{http_code}|%{time_total}|%{size_download}|%{redirect_url}',
@@ -250,10 +308,28 @@ foreach ($d in @($map.Keys)) {
             $best = $probe[$d] | Sort-Object ms | Select-Object -First 1
             if ($best.ip -ne $cands[0]) { $fixed[$d] = "$($cands[0])→$($best.ip)($($best.ms)ms)" }
         }
+        # 只钉一条实测最优地址：多钉会让系统随机分摊到已失效的边缘，成功率直接砍半
         $map[$d] = @($best.ip)
     } else {
         $map[$d] = @($cands[0]); $unverified.Add($d)
     }
+}
+
+# Fastly 边缘（raw / gist / 头像）抖动剧烈：钉之前连打 3 次，全过才用，否则顺着候选往下换
+foreach ($d in @('raw.githubusercontent.com', 'gist.githubusercontent.com', 'avatars.githubusercontent.com', 'objects.githubusercontent.com')) {
+    if (-not $map.Contains($d)) { continue }
+    $p = Get-ProbePath $d
+    $chosen = $null
+    foreach ($c in @($probe[$d] | Sort-Object ms)) {
+        $okc = 0
+        for ($i = 0; $i -lt 3; $i++) {
+            $code = & curl.exe -s -o NUL --max-time 5 --resolve ("{0}:443:{1}" -f $d, $c.ip) -w '%{http_code}' ("https://{0}{1}" -f $d, $p) 2>$null
+            if ("$code" -match '^\d{3}$' -and [int]$code -ge 200 -and [int]$code -lt 500) { $okc++ }
+        }
+        if ($okc -ge 3) { $chosen = $c.ip; break }
+    }
+    if ($chosen) { $map[$d] = @($chosen) }
+    else { $unverified.Add($d) }
 }
 Write-HostsBlock $map
 if ($fixed.Count -gt 0) {

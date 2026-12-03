@@ -9,22 +9,31 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 Write-Host '[1/5] 停止计划任务'
 Stop-ScheduledTask -TaskName $TaskName
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+Unregister-ScheduledTask -TaskName 'GitHubSNI-Bypass-Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
 
 Write-Host '[2/5] 结束进程'
 Get-Process 'GitHubSNI-Tray' -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-CimInstance Win32_Process -Filter "Name='goodbyedpi.exe'" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-    Where-Object { $_.CommandLine -like '*GitHubSNI-Bypass*daemon.ps1*' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Start-Sleep -Seconds 1
 
 Write-Host '[3/5] 清理 hosts'
 $HostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $Begin = '# >>> GitHubSNI-Bypass begin >>>'
 $End   = '# <<< GitHubSNI-Bypass end <<<'
-$txt = (Get-Content -LiteralPath $HostsFile -Encoding UTF8) -join "`n"
-$txt = [regex]::Replace($txt, "(?s)\r?\n?" + [regex]::Escape($Begin) + ".*?" + [regex]::Escape($End), '')
-Set-Content -LiteralPath $HostsFile -Value ($txt.TrimEnd() + "`n") -Encoding UTF8
+$bak = "$HostsFile.gsnib-bak"
+$txt = ''
+try { $txt = [IO.File]::ReadAllText($HostsFile) } catch { }
+if ([string]::IsNullOrWhiteSpace($txt) -and (Test-Path -LiteralPath $bak)) {
+    # hosts 已损坏（曾被写成 0 字节）时，用安装时留下的备份还原
+    $txt = [IO.File]::ReadAllText($bak)
+    Write-Host '      hosts 已损坏，从备份还原'
+}
+$txt = [regex]::Replace($txt, '(?s)\r?\n?' + [regex]::Escape($Begin) + '.*?(?:' + [regex]::Escape($End) + '|$)', '')
+$out = $txt.TrimEnd() + "`r`n"
+$tmp = "$HostsFile.gsnib-new"
+[IO.File]::WriteAllText($tmp, $out, (New-Object Text.UTF8Encoding($false)))
+try { [IO.File]::Replace($tmp, $HostsFile, $null) } catch { [IO.File]::Copy($tmp, $HostsFile, $true); Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
 ipconfig /flushdns | Out-Null
 
 Write-Host '[4/5] 卸载驱动服务'

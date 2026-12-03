@@ -1,4 +1,4 @@
-﻿GitHub SNI Bypass（Windows 版）v1.1.6
+﻿GitHub SNI Bypass（Windows 版）v1.1.22
 =====================================
 
 一、这是什么

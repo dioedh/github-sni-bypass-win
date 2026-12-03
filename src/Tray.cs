@@ -10,9 +10,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("GitHub SNI Bypass 托盘")]
 [assembly: System.Reflection.AssemblyProduct("GitHub SNI Bypass")]
 [assembly: System.Reflection.AssemblyCompany("Delete&")]
-[assembly: System.Reflection.AssemblyVersion("1.1.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.6.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.1.6")]
+[assembly: System.Reflection.AssemblyVersion("1.1.22.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.22.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.1.22")]
 
 namespace GsnibTray
 {
@@ -43,6 +43,9 @@ namespace GsnibTray
         const string DefaultArgs = "-f 1+s -k 1+s -n -e 1 --auto";
         DateTime _cfgStamp = DateTime.MinValue;
         DateTime _lastNetCheck = DateTime.MinValue;
+        DateTime _lastHeal = DateTime.MinValue;
+        DateTime _lastForceHeal = DateTime.MinValue;
+        DateTime _lastHostsCheck = DateTime.MinValue;
         int _netFails = 0;
         int _healing = 0;
         System.Threading.SynchronizationContext _ui;
@@ -59,6 +62,8 @@ namespace GsnibTray
         {
             _dir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             _exe = Path.Combine(_dir, "goodbyedpi.exe");
+            // 手动/登录启动即视为恢复，清掉上次“退出”留下的停止标记
+            try { string _sf = Path.Combine(_dir, "stop.flag"); if (File.Exists(_sf)) File.Delete(_sf); } catch { }
             _list = Path.Combine(_dir, "github-hosts.txt");
             _log = Path.Combine(_dir, "运行日志.txt");
             _cfg = Path.Combine(_dir, "参数.txt");
@@ -152,6 +157,7 @@ namespace GsnibTray
                 if (MessageBox.Show("退出后分片会停止，直到下次开机。确定退出？", "GitHub SNI Bypass",
                         MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 _userStopped = true;
+                try { File.WriteAllText(Path.Combine(_dir, "stop.flag"), DateTime.Now.ToString("s")); } catch { }
                 StopCore(true);
                 _icon.Visible = false;
                 ExitThread();
@@ -180,7 +186,12 @@ namespace GsnibTray
                 if (File.Exists(_cfg))
                 {
                     string s = File.ReadAllText(_cfg, System.Text.Encoding.UTF8).Trim();
-                    if (s.Length > 0 && !s.StartsWith("#")) return s;
+                    if (s.Length > 0 && !s.StartsWith("#"))
+                    {
+                        // 只认以 '-' 开头的参数行，防止误改（如写成 abc）把引擎参数搞坏导致 raw/gist 全断
+                        if (s.StartsWith("-")) return s;
+                        Log("参数文件内容无效（应以 - 开头），本次改用默认参数：" + s);
+                    }
                 }
             }
             catch { }
@@ -191,6 +202,23 @@ namespace GsnibTray
         {
             if (Running) return;
             if (!File.Exists(_exe)) { SetState(false, "主程序缺失"); return; }
+            // 上次异常退出可能留下孤儿分片，先清掉本目录的，避免两个引擎同时改包
+            try
+            {
+                foreach (Process q in Process.GetProcessesByName("goodbyedpi"))
+                {
+                    try
+                    {
+                        if (string.Equals(q.MainModule.FileName, _exe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            int qid = q.Id; q.Kill(); q.WaitForExit(3000);
+                            Log("清理孤儿分片（PID " + qid + "）");
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
 
             try
             {
@@ -244,6 +272,9 @@ namespace GsnibTray
             if (_ui == null) _ui = System.Threading.SynchronizationContext.Current;
             if (_userStopped) return;
 
+            // hosts 固定段可能被安全软件清掉，定期核对：缺了就补，否则界面显示“运行中”其实已经没有保护
+            CheckHostsBlock();
+
             // 日志超限就轮转：即使程序没在写日志，外部写入也不会把文件撑爆
             try
             {
@@ -252,6 +283,8 @@ namespace GsnibTray
                     string old = Path.Combine(_dir, "运行日志.old.txt");
                     if (File.Exists(old)) File.Delete(old);
                     File.Move(_log, old);
+                    // 立即重建空日志：否则轮转后到下次写日志之间，日志文件是消失的
+                    File.WriteAllText(_log, "");
                 }
             }
             catch { }
@@ -286,11 +319,10 @@ namespace GsnibTray
             StartCore();
         }
 
-        // 每 15 分钟探一次主站：整条线路劣化（节点被限速、DNS 被重新污染）时，
-        // 进程还活着但实际已经不通，只能靠实探发现，再自动重钉 hosts。
+        // 每 60 秒探一次：钉住的单条边缘一失效，成功率立刻归零，必须一分钟内换掉
         void ScheduleNetCheck()
         {
-            if (DateTime.Now - _lastNetCheck < TimeSpan.FromMinutes(15)) return;
+            if (DateTime.Now - _lastNetCheck < TimeSpan.FromMinutes(1)) return;
             if (Interlocked.CompareExchange(ref _healing, 1, 0) != 0) return;
             _lastNetCheck = DateTime.Now;
             Thread t = new Thread(delegate()
@@ -305,10 +337,15 @@ namespace GsnibTray
                     {
                         _netFails++;
                         Log("连通性探测失败（连续 " + _netFails + " 次）");
-                        if (_netFails >= 2 && !_userStopped)
+                        if (_netFails >= 1 && !_userStopped)
                         {
                             _netFails = 0;
-                            HealHosts();
+                            // 强制重钉要跳过 1 小时限频，否则边缘一死就卡一小时；这里单独限 3 分钟
+                            if (DateTime.Now - _lastForceHeal >= TimeSpan.FromMinutes(3))
+                            {
+                                _lastForceHeal = DateTime.Now;
+                                HealHosts(true);
+                            }
                         }
                     }
                 }
@@ -319,30 +356,78 @@ namespace GsnibTray
             t.Start();
         }
 
-        bool ProbeGithub()
+        // 用 curl 实探：.NET 栈受 TLS 版本、系统代理设置影响，曾误报断线并触发无效重钉
+        bool ProbeUrl(string url)
         {
             try
             {
-                // .NET 4.0 默认只协商 TLS1.0，GitHub 已拒绝，不显式打开 TLS1.2 会误判为断线
-                try { System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; }
-                catch { }
-                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://github.com/");
-                req.Method = "GET";
-                req.Timeout = 8000;
-                req.ReadWriteTimeout = 8000;
-                req.UserAgent = "GitHubSNI-Bypass";
-                req.AllowAutoRedirect = false;
-                using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
-                    return (int)resp.StatusCode < 500;
+                ProcessStartInfo psi = new ProcessStartInfo("curl.exe",
+                    "-s -o NUL --max-time 8 -w %{http_code} " + url);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    string code = p.StandardOutput.ReadToEnd().Trim();
+                    p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(12000)) { try { p.Kill(); } catch { } return false; }
+                    int n;
+                    if (!int.TryParse(code, out n)) return false;
+                    // 4xx 说明服务器已在应答（403/429 多半是限流），不能当成断线
+                    return n >= 200 && n < 500;
+                }
             }
             catch { return false; }
         }
 
-        void HealHosts()
+        bool ProbeGithub()
+        {
+            // 主站、API、raw 三条链路都要通：任何一条钉错或卡死都算连接劣化
+            return ProbeAny("https://github.com/")
+                && ProbeAny("https://api.github.com/meta")
+                && ProbeAny("https://raw.githubusercontent.com/github/gitignore/main/README.md");
+        }
+
+        // 单次抖动不算断线，同一目标连试两次
+        bool ProbeAny(string url)
+        {
+            for (int i = 0; i < 2; i++) if (ProbeUrl(url)) return true;
+            return false;
+        }
+
+        void CheckHostsBlock()
+        {
+            if (DateTime.Now - _lastHostsCheck < TimeSpan.FromMinutes(1)) return;
+            _lastHostsCheck = DateTime.Now;
+            try
+            {
+                string hosts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
+                if (!File.Exists(hosts)) return;
+                string body = File.ReadAllText(hosts);
+                int n = 0;
+                foreach (string ln in body.Split('\n'))
+                    if (ln.Length > 0 && char.IsDigit(ln[0])) n++;
+                bool ok = body.Contains("# >>> GitHubSNI-Bypass begin >>>") && body.Contains("# <<< GitHubSNI-Bypass end <<<");
+                if (!ok || n < 30)
+                {
+                    Log("hosts 固定段缺失或不完整（条目 " + n + "），自动重钉");
+                    HealHosts(true);
+                }
+            }
+            catch { }
+        }
+
+        void HealHosts(bool force = false)
         {
             string ps = Path.Combine(_dir, "install.ps1");
             if (!File.Exists(ps)) return;
-            Log("连接劣化，重新选路并改写 hosts");
+            // 限频：一小时最多重钉一次，避免网络抖动时反复改写 hosts
+            if (!force && DateTime.Now - _lastHeal < TimeSpan.FromHours(1))
+            {
+                Log("距上次重钉不足 1 小时，本次跳过");
+                return;
+            }
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
@@ -354,13 +439,33 @@ namespace GsnibTray
                 psi.RedirectStandardError = true;
                 using (Process p = Process.Start(psi))
                 {
+                    string err = p.StandardError.ReadToEnd();
                     p.StandardOutput.ReadToEnd();
                     if (!p.WaitForExit(240000)) { try { p.Kill(); } catch { } Log("重钉 hosts 超时"); return; }
-                    if (p.ExitCode != 0) { Log("重钉 hosts 失败，退出码 " + p.ExitCode); return; }
+                    if (p.ExitCode != 0)
+                    {
+                        err = (err ?? "").Trim();
+                        if (err.Length > 400) err = err.Substring(err.Length - 400);
+                        Log("重钉 hosts 失败，退出码 " + p.ExitCode + (err.Length > 0 ? "：" + err.Replace("\r", " ").Replace("\n", " ") : ""));
+                        return;
+                    }
                 }
             }
             catch (Exception ex) { Log("重钉 hosts 异常：" + ex.Message); return; }
 
+            try
+            {
+                string hosts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    @"drivers\etc\hosts");
+                string body = File.ReadAllText(hosts);
+                if (!body.Contains("# >>> GitHubSNI-Bypass begin >>>"))
+                {
+                    Log("重钉后 hosts 段缺失，放弃重启并保留原状");
+                    return;
+                }
+            }
+            catch { }
+            _lastHeal = DateTime.Now;
             Log("hosts 已更新，重启分片使新解析生效");
             // 停启与气泡都回到 UI 线程做，避免跨线程动托盘对象
             if (_ui != null)

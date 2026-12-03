@@ -13,9 +13,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("GitHub SNI Bypass")]
 [assembly: AssemblyDescription("GitHub 域名 TLS 分片，仅作用于 GitHub 443")]
 [assembly: AssemblyCompany("Delete&")]
-[assembly: AssemblyVersion("1.1.6.0")]
-[assembly: AssemblyFileVersion("1.1.6.0")]
-[assembly: AssemblyInformationalVersion("1.1.6")]
+[assembly: AssemblyVersion("1.1.22.0")]
+[assembly: AssemblyFileVersion("1.1.22.0")]
+[assembly: AssemblyInformationalVersion("1.1.22")]
 
 namespace GsnibSetup
 {
@@ -217,7 +217,7 @@ namespace GsnibSetup
             {
                 string self = Path.Combine(Program.Target, "Uninstall.exe");
                 k.SetValue("DisplayName", "GitHub SNI Bypass");
-                k.SetValue("DisplayVersion", "1.1.6");
+                k.SetValue("DisplayVersion", "1.1.22");
                 k.SetValue("Publisher", "Delete&");
                 k.SetValue("InstallLocation", Program.Target);
                 k.SetValue("DisplayIcon", Path.Combine(Program.Target, "goodbyedpi.exe"));
