@@ -1,0 +1,5 @@
+# 构建产物：安装包与中间包不入库，安装包走 Release 附件
+dist/
+src/payload.zip
+__pycache__/
+*.pyc

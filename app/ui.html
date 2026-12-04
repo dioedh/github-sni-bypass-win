@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitHub SNI Bypass</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; min-height: 100vh; padding: 18px 14px 28px;
+    font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #0d1117; color: #e6edf3;
+  }
+  .card {
+    max-width: 520px; margin: 0 auto; padding: 18px 16px 16px;
+    background: #161b22; border: 1px solid #30363d; border-radius: 14px;
+  }
+  .top { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #8b949e; flex: none; }
+  .dot.on { background: #3fb950; box-shadow: 0 0 0 3px rgba(63,185,80,.16); }
+  h1 { margin: 0; font-size: 17px; letter-spacing: .3px; }
+  .ver { margin: 6px 0 14px; font-size: 12px; color: #8b949e; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .item { padding: 9px 11px; background: #0d1117; border: 1px solid #21262d; border-radius: 9px; }
+  .item span { display: block; font-size: 11px; color: #8b949e; margin-bottom: 3px; }
+  .item b { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .item b.ok { color: #3fb950; }
+  .item b.bad { color: #f85149; }
+  .sec { margin: 16px 0 8px; font-size: 12px; color: #8b949e; display: flex; justify-content: space-between; }
+  .sec a { color: #58a6ff; text-decoration: none; font-size: 12px; }
+  .rows { display: flex; flex-direction: column; gap: 6px; }
+  .row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 9px 11px; background: #0d1117; border: 1px solid #21262d; border-radius: 9px; font-size: 13px;
+  }
+  .row .h { color: #c9d1d9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .r { font-variant-numeric: tabular-nums; color: #8b949e; padding-left: 10px; flex: none; }
+  .row .r.ok { color: #3fb950; }
+  .row .r.bad { color: #f85149; }
+  pre.log {
+    margin: 0; padding: 10px 11px; max-height: 190px; overflow: auto;
+    background: #0d1117; border: 1px solid #21262d; border-radius: 9px;
+    font-size: 11.5px; line-height: 1.6; color: #8b949e; white-space: pre-wrap; word-break: break-all;
+  }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  button {
+    flex: 1 1 44%; padding: 11px 8px; font-size: 13px; font-weight: 600; color: #fff;
+    background: #21262d; border: 1px solid #30363d; border-radius: 9px; cursor: pointer;
+  }
+  button:hover { background: #2b323b; }
+  button.on { background: #238636; border-color: #2ea043; }
+  button.on:hover { background: #2ea043; }
+  button.off { background: #3d1418; border-color: #6e2029; color: #ffb3bb; }
+  button.off:hover { background: #4d1a20; }
+  button:disabled { opacity: .55; cursor: default; }
+  .msg {
+    margin-top: 12px; padding: 10px 12px; font-size: 12px; line-height: 1.65;
+    color: #c9d1d9; background: #0d1117; border: 1px solid #21262d; border-radius: 9px;
+    white-space: pre-wrap; word-break: break-all; display: none;
+  }
+  .msg.show { display: block; }
+  .foot { margin-top: 14px; font-size: 11px; color: #6e7681; text-align: center; line-height: 1.8; }
+  .foot a { color: #58a6ff; text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="top">
+    <div class="dot" id="dot"></div>
+    <h1>GitHub SNI Bypass</h1>
+  </div>
+  <div class="ver" id="ver">读取中…</div>
+
+  <div class="grid">
+    <div class="item"><span>分片引擎</span><b id="engine">—</b></div>
+    <div class="item"><span>运行状态</span><b id="state">—</b></div>
+    <div class="item"><span>hosts 条目</span><b id="hosts">—</b></div>
+    <div class="item"><span>接管域名</span><b id="domains">—</b></div>
+    <div class="item"><span>开机自启</span><b id="auto">—</b></div>
+    <div class="item"><span>托盘进程</span><b id="tray">—</b></div>
+  </div>
+
+  <div class="sec"><span>四域连通（github / api / raw / codeload）</span><a href="#" id="btnProbe">重测</a></div>
+  <div class="rows" id="probe"><div class="row"><div class="h">检测中…</div></div></div>
+
+  <div class="sec"><span>最近日志</span><a href="#" id="btnLog">刷新</a></div>
+  <pre class="log" id="log">读取中…</pre>
+
+  <div class="btns">
+    <button class="on" id="bStart">启动分片</button>
+    <button class="off" id="bStop">停止分片</button>
+    <button id="bRestart">立即重启</button>
+    <button id="bRepin">重新选路</button>
+    <button id="bOpenLog">打开日志文件</button>
+    <button id="bOpenDir">打开安装目录</button>
+  </div>
+  <div class="msg" id="msg"></div>
+
+  <div class="foot">
+    <div>当前参数：<span id="args">—</span></div>
+    <div><a href="https://github.com/dioedh/github-sni-bypass-win" target="_blank" rel="noopener">github.com/dioedh/github-sni-bypass-win</a></div>
+  </div>
+</div>
+
+<script>
+var LABEL = {
+  'github.com': 'github.com（主站）',
+  'api.github.com': 'api.github.com（接口）',
+  'raw.githubusercontent.com': 'raw（原始文件）',
+  'codeload.github.com': 'codeload（打包下载）'
+};
+
+function $(id) { return document.getElementById(id); }
+
+function setText(id, text, cls) {
+  var el = $(id);
+  el.textContent = text;
+  el.className = cls || '';
+}
+
+function msg(text, ok) {
+  var m = $('msg');
+  m.textContent = text;
+  m.className = 'msg show';
+  m.style.color = ok ? '#3fb950' : '#f85149';
+}
+
+function getJson(url) {
+  return fetch(url, { cache: 'no-store' }).then(function (r) { return r.json(); });
+}
+
+function loadStatus() {
+  return getJson('/api/status').then(function (o) {
+    $('ver').textContent = (o.ver || '未知版本') + ' · 本机 ' + location.host;
+    $('dot').className = 'dot' + (o.running ? ' on' : '');
+    setText('engine', o.running ? 'PID ' + o.engine : '未运行', o.running ? 'ok' : 'bad');
+    setText('state', o.running ? '运行中' : '已停止', o.running ? 'ok' : 'bad');
+    setText('hosts', (o.hosts || 0) + ' 条', o.hosts >= 30 ? 'ok' : 'bad');
+    setText('domains', (o.domains || 0) + ' 个');
+    setText('auto', o.autostart ? '已开启' : '未开启', o.autostart ? 'ok' : '');
+    setText('tray', 'PID ' + (o.tray || '?'));
+    $('args').textContent = o.args || '—';
+  });
+}
+
+function loadProbe() {
+  $('probe').innerHTML = '<div class="row"><div class="h">探测中…</div></div>';
+  return getJson('/api/probe').then(function (list) {
+    var box = $('probe');
+    box.innerHTML = '';
+    if (!list || !list.length) {
+      box.innerHTML = '<div class="row"><div class="h">没拿到探测结果</div></div>';
+      return;
+    }
+    list.forEach(function (it) {
+      var row = document.createElement('div');
+      row.className = 'row';
+      var h = document.createElement('div');
+      h.className = 'h';
+      h.textContent = LABEL[it.host] || it.host;
+      var r = document.createElement('div');
+      var good = /^[2-4]/.test(String(it.code));
+      r.className = 'r ' + (good ? 'ok' : 'bad');
+      r.textContent = (it.code === '000' ? '超时' : it.code) + ' · ' + (Number(it.t) > 0 ? Number(it.t).toFixed(2) + 's' : '—');
+      row.appendChild(h); row.appendChild(r);
+      box.appendChild(row);
+    });
+  });
+}
+
+function loadLog() {
+  return fetch('/api/log', { cache: 'no-store' }).then(function (r) { return r.text(); }).then(function (t) {
+    $('log').textContent = (t || '').trim() || '（暂无日志）';
+  });
+}
+
+function act(do_, btn, label) {
+  var old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = label + '…';
+  fetch('/api/act?do=' + do_, { cache: 'no-store' }).then(function (r) { return r.json(); })
+    .then(function (o) {
+      msg(o.msg || (o.ok ? '已执行' : '失败'), !!o.ok);
+    })
+    .catch(function (e) { msg('执行失败：' + e, false); })
+    .then(function () {
+      btn.disabled = false;
+      btn.textContent = old;
+      return refresh();
+    });
+}
+
+function refresh() {
+  return loadStatus().then(loadProbe).then(loadLog).catch(function (e) {
+    msg('读取状态失败：' + e, false);
+  });
+}
+
+$('bStart').addEventListener('click', function () { act('start', this, '启动'); });
+$('bStop').addEventListener('click', function () { act('stop', this, '停止'); });
+$('bRestart').addEventListener('click', function () { act('restart', this, '重启'); });
+$('bRepin').addEventListener('click', function () { act('repin', this, '选路'); });
+$('bOpenLog').addEventListener('click', function () { act('log', this, '打开'); });
+$('bOpenDir').addEventListener('click', function () { act('dir', this, '打开'); });
+$('btnProbe').addEventListener('click', function (e) { e.preventDefault(); loadProbe(); });
+$('btnLog').addEventListener('click', function (e) { e.preventDefault(); loadLog(); });
+
+refresh();
+setInterval(loadStatus, 8000);
+</script>
+</body>
+</html>

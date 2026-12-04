@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -13,9 +13,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("GitHub SNI Bypass")]
 [assembly: AssemblyDescription("GitHub 域名 TLS 分片，仅作用于 GitHub 443")]
 [assembly: AssemblyCompany("Delete&")]
-[assembly: AssemblyVersion("1.3.2.0")]
-[assembly: AssemblyFileVersion("1.3.2.0")]
-[assembly: AssemblyInformationalVersion("1.3.2")]
+[assembly: AssemblyVersion("1.3.6.0")]
+[assembly: AssemblyFileVersion("1.3.6.0")]
+[assembly: AssemblyInformationalVersion("1.3.6")]
 
 namespace GsnibSetup
 {
@@ -24,6 +24,8 @@ namespace GsnibSetup
         public const string Target = @"D:\实用软件\GitHubSNI-Bypass";
         public const string TaskName = "GitHubSNI-Bypass";
         public const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GitHubSNI-Bypass";
+        public const string ShortcutName = "GitHub SNI Bypass 界面.lnk";
+        public const string UiUrl = "http://127.0.0.1:18083/";
 
         [STAThread]
         static void Main(string[] args)
@@ -198,6 +200,7 @@ namespace GsnibSetup
                 Log(log, "安装脚本退出码：" + code);
 
                 WriteUninstallEntry();
+                CreateDesktopShortcut(log);
 
                 string resultFile = Path.Combine(Program.Target, "安装结果.txt");
                 string result = File.Exists(resultFile) ? File.ReadAllText(resultFile, Encoding.UTF8).Trim() : "";
@@ -217,10 +220,10 @@ namespace GsnibSetup
             {
                 string self = Path.Combine(Program.Target, "Uninstall.exe");
                 k.SetValue("DisplayName", "GitHub SNI Bypass");
-                k.SetValue("DisplayVersion", "1.3.2");
+                k.SetValue("DisplayVersion", "1.3.6");
                 k.SetValue("Publisher", "Delete&");
                 k.SetValue("InstallLocation", Program.Target);
-                k.SetValue("DisplayIcon", Path.Combine(Program.Target, "goodbyedpi.exe"));
+                k.SetValue("DisplayIcon", Path.Combine(Program.Target, "app.ico"));
                 k.SetValue("UninstallString", "\"" + self + "\" /uninstall");
                 k.SetValue("QuietUninstallString", "\"" + self + "\" /uninstall /s");
                 k.SetValue("NoModify", 1, RegistryValueKind.DWord);
@@ -234,6 +237,46 @@ namespace GsnibSetup
             Registry.LocalMachine.DeleteSubKeyTree(Program.UninstallKey, false);
         }
 
+        // 桌面快捷方式：直指本机界面，图标用安装目录里的 app.ico
+        public static void CreateDesktopShortcut(Action<string> log)
+        {
+            try
+            {
+                string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    Program.ShortcutName);
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                object shell = Activator.CreateInstance(shellType);
+                object sc = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell,
+                    new object[] { lnk });
+                Type scType = sc.GetType();
+                // 目标必须写真实 exe + --ui：WScript 的 TargetPath 不接受 http:// 地址，
+                // 存成 URL 会得到一个“双击没反应”的空壳快捷方式
+                scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc,
+                    new object[] { Path.Combine(Program.Target, "GitHubSNI-Tray.exe") });
+                scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { "--ui" });
+                scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc,
+                    new object[] { Program.Target });
+                scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc,
+                    new object[] { Path.Combine(Program.Target, "app.ico") });
+                scType.InvokeMember("Description", BindingFlags.SetProperty, null, sc,
+                    new object[] { "GitHub SNI Bypass 控制界面（默认浏览器打开）" });
+                scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                Log(log, "已创建桌面快捷方式：" + lnk);
+            }
+            catch (Exception ex) { Log(log, "创建桌面快捷方式失败：" + ex.Message); }
+        }
+
+        public static void RemoveDesktopShortcut()
+        {
+            try
+            {
+                string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    Program.ShortcutName);
+                if (File.Exists(lnk)) File.Delete(lnk);
+            }
+            catch { }
+        }
+
         public static bool IsInstalled()
         {
             using (RegistryKey k = Registry.LocalMachine.OpenSubKey(Program.UninstallKey))
@@ -243,6 +286,7 @@ namespace GsnibSetup
         public static void Uninstall(Action<string> log)
         {
             try { StopExisting(); } catch { }
+            RemoveDesktopShortcut();
 
             string ps = Path.Combine(Program.Target, "uninstall.ps1");
             if (File.Exists(ps))

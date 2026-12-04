@@ -114,6 +114,7 @@ function Resolve-GitHub([string]$Name) {
 
 $map = [ordered]@{}
 # 已知 GitHub 边缘种子：只靠 DoH 往往只能拿到远端节点，加进来一起比延迟
+# 实测这批在抖动窗口外都能稳定连通；140.82.121.3 实测 0/3 全失败，不要放进表里
 $seed = @('20.27.177.113', '20.247.166.64', '57.155.223.240', '20.205.243.166')
 # 种子只给 GitHub 主站系域名用；raw/codeload/avatars 等走各自的 CDN，混用会返回 404
 $seedFor = @('github.com', 'api.github.com', 'gist.github.com')
@@ -131,9 +132,13 @@ foreach ($d in (Get-Content -LiteralPath (Join-Path $Target 'github-hosts.txt'))
     if ($seedFor -contains $d) { $cand = @($cand + $seed) }
     # codeload 走独立 CDN，吞吐差异比延迟大，单独给已知快节点并放宽候选上限
     if ($d -eq 'codeload.github.com') { $cand = @($cand + @('57.155.223.241', '20.6.7.16', '20.247.166.65')) }
-    # raw 的 4 个边缘质量差异大（实测 .109 有 1/8 卡死），全部纳入比较
-    if ($d -eq 'raw.githubusercontent.com') { $cand = @($cand + @('185.199.108.133', '185.199.110.133', '185.199.111.133')) }
-    $cap = if ($d -eq 'codeload.github.com' -or $d -eq 'raw.githubusercontent.com') { 6 } else { 3 }
+    # raw 的 4 个边缘质量差异大（实测 .109 可用，.108/.110/.111 整段被封锁），全部纳入比较
+    if ($d -eq 'raw.githubusercontent.com') { $cand = @($cand + @('185.199.109.133', '185.199.108.133', '185.199.110.133', '185.199.111.133')) }
+    # githubassets 四个边缘是同机房不同服务器，吞吐差异可达 10 倍（实测 .110 长期只有 30KB/s，.111 达 580KB/s）。
+    # 这四台的快慢差别是持久的，按固定优先级 111→109→108→110 依次实测取第一条达标边，
+    # 不要用“谁这一秒最快”来决定：抖动窗口里 .110 偶尔也会蹦一下，选进去就是页面永久卡白
+    if ($d -eq 'github.githubassets.com') { $cand = @('185.199.111.215', '185.199.109.215', '185.199.108.215', '185.199.110.215') }
+    $cap = if ($d -eq 'codeload.github.com' -or $d -eq 'raw.githubusercontent.com' -or $d -eq 'github.githubassets.com') { 6 } else { 3 }
     $map[$d] = @($cand | Select-Object -Unique | Select-Object -First $cap)
 }
 function Write-HostsBlock($m) {
@@ -204,13 +209,17 @@ Write-Host ("      计划任务已注册，兜底拉起间隔 {0}" -f ($rep -joi
 
 # 独立看门狗：主任务因分片存活而卡在 Running 时，单靠重复触发器拉不起来，需要外部清场再拉起
 $wdName = 'GitHubSNI-Bypass-Watchdog'
-$wdAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + (Join-Path $Target 'watchdog.ps1') + '"')
+# 用 wscript 调 VBS 拉起，wscript 是 GUI 子系统宿主，Windows 不会为它创建控制台；
+# 以前直接写 powershell.exe 时，控制台窗口在参数生效前就画出来了，每分钟闪一次黑框
+$wdAction = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('//B "' + (Join-Path $Target 'watchdog.vbs') + '"')
+# 看门狗间隔 5 分钟：它只在托盘已死时才动作，平时只是查一次进程就退出；
+# 1 分钟一次过于频繁，5 分钟既能把死掉的托盘拉回来，又不打扰日常使用
 $wdTrigger = New-ScheduledTaskTrigger -Once -At ([DateTime]::Now)
-$wdTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At ([DateTime]::Now) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration ([TimeSpan]::FromDays(3650))).Repetition
+$wdTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At ([DateTime]::Now) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration ([TimeSpan]::FromDays(3650))).Repetition
 Unregister-ScheduledTask -TaskName $wdName -Confirm:$false -ErrorAction SilentlyContinue
-Register-ScheduledTask -TaskName $wdName -Action $wdAction -Trigger $wdTrigger -Principal $principal -Settings $settings -Description 'GitHubSNI-Bypass 看门狗：每分钟确认托盘存活' | Out-Null
+Register-ScheduledTask -TaskName $wdName -Action $wdAction -Trigger $wdTrigger -Principal $principal -Settings $settings -Description 'GitHubSNI-Bypass 看门狗：每 5 分钟确认托盘存活' | Out-Null
 if (-not (Get-ScheduledTask -TaskName $wdName -ErrorAction SilentlyContinue)) { Write-Host '      看门狗任务注册失败' -ForegroundColor Red; exit 1 }
-Write-Host '      看门狗任务已注册（每分钟检查一次）'
+Write-Host '      看门狗任务已注册（每 5 分钟检查一次）'
 
 Write-Host '[4/6] 立即启动'
 Start-ScheduledTask -TaskName $TaskName
@@ -227,6 +236,7 @@ function Get-ProbePath([string]$h) {
         'codeload.github.com'           { return '/microsoft/TypeScript/zip/refs/heads/main' }
         'ghcr.io'                       { return '/v2/' }
         'media.githubusercontent.com'   { return '/media/git-lfs/git-lfs/main/README.md' }
+        'github.githubassets.com'       { return '/__gsnib_speed_probe__.bin' }
     }
     if ($h -like 'avatars*.githubusercontent.com' -or $h -eq 'avatars.githubusercontent.com') { return '/u/1?v=4' }
     return '/'
@@ -242,13 +252,20 @@ foreach ($d in @($map.Keys)) {
         $idx++
         $of = Join-Path $tmp "$idx.out"
         $p = Get-ProbePath $d
-        $cargs = @('-s', '-o', 'NUL')
-        if ($d -eq 'codeload.github.com') { $cargs += @('-r', '0-1048575') }   # 下 1MB 才算得出吞吐
-        elseif ($d -eq 'raw.githubusercontent.com') { $cargs += @('-r', '0-65535') }   # raw 要下 64KB 才暴露中途卡死
-        elseif ($d -ne 'github.com') { $cargs += @('-r', '0-1') }   # 主站要整页才看得出限速
-        $cargs += @('--max-time', '6', '--resolve', ("{0}:443:{1}" -f $d, $ip),
-                    '-w', '%{http_code}|%{time_total}|%{size_download}|%{redirect_url}',
-                    ("https://{0}{1}" -f $d, $p))
+        $url = ("https://{0}{1}" -f $d, $p)
+        $fmt = '%{http_code}|%{time_total}|%{size_download}|%{redirect_url}'
+        $tmo = if ($d -eq 'github.githubassets.com') { '12' } else { '6' }
+        $cargs = @('-s', '--max-time', $tmo, '--resolve', ("{0}:443:{1}" -f $d, $ip))
+        if ($d -eq 'github.githubassets.com') {
+            # githubassets 的 404 响应体固定 126KB，正好当吞吐样本（这条边限速时 30KB/s，正常时 500KB/s+）
+            $cargs += @('-r', '0-131071')
+            $cargs += @('-o', 'NUL', '-w', $fmt, $url)
+        } else {
+            if ($d -eq 'codeload.github.com') { $cargs += @('-r', '0-1048575') }   # 下 1MB 才算得出吞吐
+            elseif ($d -eq 'raw.githubusercontent.com') { $cargs += @('-r', '0-65535') }   # raw 要下 64KB 才暴露中途卡死
+            elseif ($d -ne 'github.com') { $cargs += @('-r', '0-1') }   # 主站要整页才看得出限速
+            $cargs += @('-o', 'NUL', '-w', $fmt, $url)
+        }
         $pr = Start-Process -FilePath 'curl.exe' -ArgumentList $cargs -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput $of -RedirectStandardError (Join-Path $tmp "$idx.err")
         $null = $tasks.Add([pscustomobject]@{ d = $d; ip = $ip; proc = $pr; out = $of })
@@ -262,9 +279,11 @@ foreach ($t in $tasks) { if (-not $t.proc.HasExited) { try { $t.proc.Kill() } ca
 
 $probe = @{}
 foreach ($t in $tasks) {
-    $line = ''
-    try { $line = (Get-Content -LiteralPath $t.out -Raw -ErrorAction SilentlyContinue) } catch { }
-    if (-not $line) { continue }
+    $raw = ''
+    try { $raw = (Get-Content -LiteralPath $t.out -Raw -ErrorAction SilentlyContinue) } catch { }
+    if (-not $raw) { continue }
+
+    $line = ($raw.Trim() -split "`n")[0]
     $a = ($line.Trim() -split '\|')
     if ($a.Count -lt 3) { continue }
     if ($a[0] -notmatch '^\d{3}$') { continue }
@@ -274,6 +293,8 @@ foreach ($t in $tasks) {
     [void][int64]::TryParse($a[2], [ref]$size)
     if ($code -lt 200 -or $code -ge 500) { continue }
     if ($t.d -eq 'github.com' -and $size -lt 100000) { continue }
+    # githubassets 的吞吐样本必须真的下到 126KB 的 404 体，否则说明这轮被限速/截断，直接废弃
+    if ($t.d -eq 'github.githubassets.com' -and $size -lt 100000) { continue }
     # api 必须由 API 边缘直接应答：被 301 到主站说明钉错节点，API 客户端会拿到 HTML
     if ($t.d -eq 'api.github.com' -and $a.Count -ge 4 -and $a[3]) { continue }
     if ($a.Count -ge 4 -and $a[3]) {
@@ -300,8 +321,24 @@ $fixed = @{}
 $unverified = New-Object System.Collections.Generic.List[string]
 foreach ($d in @($map.Keys)) {
     $cands = @($map[$d])
+    # githubassets 单独裁决：按 111→109→108→110 顺序取第一条吞吐达标的边；
+    # 一条都不达标（正赶上线路径抖动窗口）就固定落在 .111，绝不留在长期的 .110 慢边
+    if ($d -eq 'github.githubassets.com') {
+        $pick = $null
+        foreach ($c in $cands) {
+            $pe = @($probe[$d] | Where-Object { $_.ip -eq $c })
+            if ($pe.Count -gt 0 -and $pe[0].kbs -ge 100) { $pick = $pe[0]; break }
+        }
+        if ($null -eq $pick) {
+            $pick = [pscustomobject]@{ ip = '185.199.111.215'; kbs = 0 }
+            $unverified.Add($d)
+        }
+        if ($pick.ip -ne $cands[0]) { $fixed[$d] = "$($cands[0])→$($pick.ip)（$($pick.kbs)KB/s）" }
+        $map[$d] = @($pick.ip)
+        continue
+    }
     if ($probe.ContainsKey($d) -and $probe[$d].Count -gt 0) {
-        if ($d -eq 'codeload.github.com') {
+        if ($d -eq 'codeload.github.com' -or $d -eq 'github.githubassets.com') {
             $best = $probe[$d] | Sort-Object kbs -Descending | Select-Object -First 1
             if ($best.ip -ne $cands[0]) { $fixed[$d] = "$($cands[0])→$($best.ip)($($best.kbs)KB/s)" }
         } else {
@@ -311,12 +348,20 @@ foreach ($d in @($map.Keys)) {
         # 只钉一条实测最优地址：多钉会让系统随机分摊到已失效的边缘，成功率直接砍半
         $map[$d] = @($best.ip)
     } else {
-        $map[$d] = @($cands[0]); $unverified.Add($d)
+        # 所有候选都没通过实测：绝不盲钉第一条，否则会把死 IP 写进 hosts（实测过把主站钉死）
+        $keep = @()
+        if ($prev.ContainsKey($d.ToLower())) { $keep = @($prev[$d.ToLower()] | Where-Object { Test-GitHubIp $_ } | Select-Object -Unique) }
+        if ($keep.Count -gt 0) { $map[$d] = @($keep[0]) }
+        else { $map.Remove($d) }
+        $unverified.Add($d)
     }
 }
 
 # Fastly 边缘（raw / gist / 头像）抖动剧烈：钉之前连打 3 次，全过才用，否则顺着候选往下换
-foreach ($d in @('raw.githubusercontent.com', 'gist.githubusercontent.com', 'avatars.githubusercontent.com', 'objects.githubusercontent.com')) {
+# 主站系（github.com / api / gist / www）同样必须过这一关：只按延迟选优会在抖动时选中偶发能通、随后变死的边缘
+foreach ($d in @('github.com', 'www.github.com', 'api.github.com', 'gist.github.com',
+                 'raw.githubusercontent.com', 'gist.githubusercontent.com',
+                 'avatars.githubusercontent.com', 'objects.githubusercontent.com')) {
     if (-not $map.Contains($d)) { continue }
     $p = Get-ProbePath $d
     $chosen = $null
@@ -326,7 +371,10 @@ foreach ($d in @('raw.githubusercontent.com', 'gist.githubusercontent.com', 'ava
             $code = & curl.exe -s -o NUL --max-time 5 --resolve ("{0}:443:{1}" -f $d, $c.ip) -w '%{http_code}' ("https://{0}{1}" -f $d, $p) 2>$null
             if ("$code" -match '^\d{3}$' -and [int]$code -ge 200 -and [int]$code -lt 500) { $okc++ }
         }
-        if ($okc -ge 3) { $chosen = $c.ip; break }
+        # raw 在本网络被整段封锁，四个边缘实测只剩一个 2/3 可用：
+        # 对 raw 放宽到 2/3，否则一个都通不过、只能沿用上一轮里已死的地址
+        $need = if ($d -eq 'raw.githubusercontent.com') { 2 } else { 3 }
+        if ($okc -ge $need) { $chosen = $c.ip; break }
     }
     if ($chosen) { $map[$d] = @($chosen) }
     else { $unverified.Add($d) }
@@ -343,7 +391,7 @@ if ($OnlyHosts) { exit 0 }
 Write-Host '[6/6] 自检'
 $ok = $true
 $tray = Get-Process 'GitHubSNI-Tray' -ErrorAction SilentlyContinue
-if ($tray) { Write-Host "      托盘已运行（PID $($tray.Id)），右下角应有绿色 G 图标" -ForegroundColor Green }
+if ($tray) { Write-Host "      托盘已运行（PID $($tray.Id)），任务栏右下角应能看到 GitHub 猫图标（默认收在隐藏区）" -ForegroundColor Green }
 else { Write-Host '      托盘未启动，见 运行日志.txt' -ForegroundColor Yellow; $ok = $false }
 $proc = Get-CimInstance Win32_Process -Filter "Name='goodbyedpi.exe'" -ErrorAction SilentlyContinue
 if ($proc) { Write-Host "      主程序在运行（PID $($proc.ProcessId)）" -ForegroundColor Green }
