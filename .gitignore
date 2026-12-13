@@ -1,0 +1,9 @@
+bin/
+data/
+log/
+dist/
+*.exe
+*.lnk
+*.zip
+*.log
+*.tmp

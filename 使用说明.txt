@@ -1,0 +1,7 @@
+GitHub SNI Bypass（Windows 移植）
+- 启动：双击「启动加速.lnk」或托盘右键「启动加速」
+- 停止：托盘右键「退出（不再自愈）」，完全停止且不自愈
+- 开机自启：托盘右键勾选「开机自动启动加速」，登录时自动启动服务并拉起托盘
+- 配置：conf\config.conf（受管域、端口、参数与 4.3.7 一致）
+- 核心：bin\ghrp.exe 本地 TLS 反代（自签 CA 已入根）；bin\ciadpi.exe 分片
+- 诊断：log\运行日志.txt、log\ghrp.log
